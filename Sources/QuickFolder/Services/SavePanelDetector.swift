@@ -16,9 +16,10 @@ struct DetectedSavePanel: Equatable, Sendable {
     }
 }
 
-private let axObserverCallback: AXObserverCallback = { _, _, _, _ in
+private let axObserverCallback: AXObserverCallback = { _, _, notification, _ in
+    let notifName = notification as String
     Task { @MainActor in
-        SavePanelDetector.shared.handleAXEvent()
+        SavePanelDetector.shared.handleAXEvent(notification: notifName)
     }
 }
 
@@ -26,7 +27,13 @@ private let axObserverCallback: AXObserverCallback = { _, _, _, _ in
 final class SavePanelDetector: ObservableObject {
     static let shared = SavePanelDetector()
 
-    @Published var activePanel: DetectedSavePanel?
+    @Published var activePanel: DetectedSavePanel? {
+        didSet {
+            if (oldValue == nil) != (activePanel == nil) {
+                updateFallbackTimerState()
+            }
+        }
+    }
     @Published var isAccessibilityTrusted: Bool = false
     @Published private(set) var excludedBundleIDs: Set<String> = []
 
@@ -38,12 +45,16 @@ final class SavePanelDetector: ObservableObject {
     private var lastTargetPID: pid_t?
     private var observedPID: pid_t?
     private var axObserver: AXObserver?
+    private var axObserverFailedForFrontApp: Bool = false
     private weak var inProcessTestPanel: NSSavePanel?
     private let workerQueue = DispatchQueue(label: "com.hunglx.QuickFolder.SavePanelDetector", qos: .userInitiated)
     private var isPollingInFlight = false
     private var trailingPollTask: Task<Void, Never>?
     private var lastAutoJumpedSessionKey: String?
     private var workspaceActivateToken: NSObjectProtocol?
+    private var workspaceHideToken: NSObjectProtocol?
+    private var workspaceTerminateToken: NSObjectProtocol?
+    private var accessibilityChangedToken: NSObjectProtocol?
 
     private init() {
         if let savedExcluded = UserDefaults.standard.stringArray(forKey: excludedAppsKey) {
@@ -74,15 +85,14 @@ final class SavePanelDetector: ObservableObject {
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: prompt] as CFDictionary
         let trusted = AXIsProcessTrustedWithOptions(options)
         self.isAccessibilityTrusted = trusted
-        if trusted {
-            attachAXObserverToFrontmostApp()
-        }
+        attachAXObserverToFrontmostApp()
         return trusted
     }
 
     func registerInProcessTestPanel(_ panel: NSSavePanel?) {
         self.inProcessTestPanel = panel
         pollNow()
+        updateFallbackTimerState()
     }
 
     func startMonitoring() {
@@ -101,24 +111,128 @@ final class SavePanelDetector: ObservableObject {
             }
         }
 
-        // Low-frequency fallback safety check (2.5s) since AXObserver + NSWorkspace handle instant events
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self = self else { return }
-                let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-                if self.activePanel == nil && self.inProcessTestPanel == nil &&
-                   (frontBundle == "com.apple.finder" || frontBundle == Bundle.main.bundleIdentifier) {
-                    return
+        if workspaceHideToken == nil {
+            workspaceHideToken = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didHideApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let pid = app?.processIdentifier
+                Task { @MainActor in
+                    guard let self, let pid else { return }
+                    if self.activePanel?.appPID == pid || self.observedPID == pid {
+                        self.pollNow()
+                    }
                 }
-                self.pollNow()
             }
+        }
+
+        if workspaceTerminateToken == nil {
+            workspaceTerminateToken = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didTerminateApplicationNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let pid = app?.processIdentifier
+                Task { @MainActor in
+                    guard let self, let pid else { return }
+                    if self.observedPID == pid {
+                        self.detachAXObserver()
+                        self.axObserverFailedForFrontApp = false
+                        self.updateFallbackTimerState()
+                    }
+                    if self.activePanel?.appPID == pid {
+                        self.pollNow()
+                    }
+                }
+            }
+        }
+
+        if accessibilityChangedToken == nil {
+            accessibilityChangedToken = DistributedNotificationCenter.default().addObserver(
+                forName: Notification.Name("com.apple.accessibility.api"),
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.checkAccessibilityPermission(prompt: false)
+                }
+            }
+        }
+
+        updateFallbackTimerState()
+    }
+
+    private func updateFallbackTimerState() {
+        let needsFallbackTimer = (activePanel != nil)
+            || (inProcessTestPanel?.isVisible == true)
+            || axObserverFailedForFrontApp
+
+        if needsFallbackTimer {
+            if timer == nil {
+                let fallbackTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self = self else { return }
+                        let stillNeeded = (self.activePanel != nil)
+                            || (self.inProcessTestPanel?.isVisible == true)
+                            || self.axObserverFailedForFrontApp
+                        guard stillNeeded else {
+                            self.stopFallbackTimer()
+                            return
+                        }
+                        self.pollNow()
+                    }
+                }
+                fallbackTimer.tolerance = 0.5
+                timer = fallbackTimer
+            }
+        } else {
+            stopFallbackTimer()
         }
     }
 
-    fileprivate func handleAXEvent() {
+    private func stopFallbackTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    fileprivate func handleAXEvent(notification: String) {
+        // When no save panel is currently open, ignore move/resize/destroy noise from unrelated UI elements
+        // (such as tooltips or web content popovers) so idle apps trigger zero polls.
+        // Note: Sandboxed macOS Save/Open sheets hosted by openAndSavePanelService often emit
+        // AXFocusedUIElementChanged rather than AXSheetCreated on the host app, so include it here.
+        if activePanel == nil && inProcessTestPanel == nil {
+            guard notification == kAXWindowCreatedNotification ||
+                  notification == kAXSheetCreatedNotification ||
+                  notification == kAXFocusedWindowChangedNotification ||
+                  notification == kAXFocusedUIElementChangedNotification else {
+                return
+            }
+        }
+
+        if activePanel == nil && inProcessTestPanel == nil {
+            // Bounded re-check schedule (70ms, 180ms, 400ms, 800ms) catches both fast local panels
+            // (<= 180ms) and slower remote openAndSavePanelService / Word sheets without any idle polling.
+            if notification != kAXFocusedUIElementChangedNotification {
+                pollNow()
+            }
+            trailingPollTask?.cancel()
+            trailingPollTask = Task { @MainActor [weak self] in
+                let delaysNs: [UInt64] = [70_000_000, 110_000_000, 220_000_000, 400_000_000]
+                for delay in delaysNs {
+                    try? await Task.sleep(nanoseconds: delay)
+                    guard !Task.isCancelled, let self else { return }
+                    if self.activePanel != nil { return }
+                    self.pollNow()
+                }
+            }
+            return
+        }
+
         pollNow()
-        // Coalesce trailing re-check (120ms) to catch final sheet slide-in bounds without Task pile-up during 60fps window drags
+        // Coalesce trailing re-check (120ms) to catch final sheet slide-in/dismissal bounds without Task pile-up during 60fps window drags
         trailingPollTask?.cancel()
         trailingPollTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 120_000_000)
@@ -128,20 +242,39 @@ final class SavePanelDetector: ObservableObject {
     }
 
     private func attachAXObserverToFrontmostApp() {
-        guard AXIsProcessTrusted(),
+        let trusted = AXIsProcessTrusted()
+        if isAccessibilityTrusted != trusted {
+            isAccessibilityTrusted = trusted
+        }
+        guard trusted,
               let frontApp = NSWorkspace.shared.frontmostApplication else {
             detachAXObserver()
+            axObserverFailedForFrontApp = false
+            updateFallbackTimerState()
             return
         }
 
         let pid = frontApp.processIdentifier
         let myPID = ProcessInfo.processInfo.processIdentifier
-        if pid == myPID || frontApp.bundleIdentifier == "com.apple.finder" {
+        let frontBundle = frontApp.bundleIdentifier
+
+        if pid == myPID || frontBundle == "com.apple.finder" {
             detachAXObserver()
+            axObserverFailedForFrontApp = false
+            updateFallbackTimerState()
+            return
+        }
+
+        // Sandboxed Save/Open XPC service briefly takes focus; keep fallback active while it is frontmost
+        if frontBundle == "com.apple.appkit.xpc.openAndSavePanelService" {
+            axObserverFailedForFrontApp = true
+            updateFallbackTimerState()
             return
         }
 
         if observedPID == pid, axObserver != nil {
+            axObserverFailedForFrontApp = false
+            updateFallbackTimerState()
             return
         }
 
@@ -150,26 +283,46 @@ final class SavePanelDetector: ObservableObject {
         var newObserver: AXObserver?
         guard AXObserverCreate(pid, axObserverCallback, &newObserver) == .success,
               let observer = newObserver else {
+            axObserverFailedForFrontApp = true
+            updateFallbackTimerState()
             return
         }
 
         let axApp = AXUIElementCreateApplication(pid)
-        let notifications: [String] = [
+        let coreNotifications: [String] = [
             kAXWindowCreatedNotification,
             kAXSheetCreatedNotification,
             kAXFocusedWindowChangedNotification,
+            kAXFocusedUIElementChangedNotification
+        ]
+        let trackingNotifications: [String] = [
             kAXUIElementDestroyedNotification,
             kAXWindowMovedNotification,
             kAXWindowResizedNotification
         ]
 
-        for notif in notifications {
-            AXObserverAddNotification(observer, axApp, notif as CFString, nil)
+        var coreRegistered = 0
+        for notif in coreNotifications {
+            let err = AXObserverAddNotification(observer, axApp, notif as CFString, nil)
+            if err == .success || err == .notificationAlreadyRegistered {
+                coreRegistered += 1
+            }
+        }
+        for notif in trackingNotifications {
+            _ = AXObserverAddNotification(observer, axApp, notif as CFString, nil)
+        }
+
+        guard coreRegistered > 0 else {
+            axObserverFailedForFrontApp = true
+            updateFallbackTimerState()
+            return
         }
 
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
         self.axObserver = observer
         self.observedPID = pid
+        self.axObserverFailedForFrontApp = false
+        updateFallbackTimerState()
     }
 
     private func detachAXObserver() {
@@ -210,12 +363,14 @@ final class SavePanelDetector: ObservableObject {
         let primaryScreenHeight = ScreenGeometry.primaryScreenHeight
         let excludedSnapshot = self.excludedBundleIDs
 
-        // Cache bundleIDs of running apps on MainActor
+        // Build bundleByPID only for frontPID and previous target PID (never enumerate all runningApplications)
         var bundleByPID: [pid_t: String] = [:]
-        for app in NSWorkspace.shared.runningApplications {
-            if let bid = app.bundleIdentifier {
-                bundleByPID[app.processIdentifier] = bid
-            }
+        if let frontPID, let bid = frontApp?.bundleIdentifier {
+            bundleByPID[frontPID] = bid
+        }
+        if let prevPID, bundleByPID[prevPID] == nil,
+           let bid = NSRunningApplication(processIdentifier: prevPID)?.bundleIdentifier {
+            bundleByPID[prevPID] = bid
         }
 
         // Run all WindowServer & Accessibility IPC off the main thread so the UI never blocks
