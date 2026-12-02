@@ -316,6 +316,7 @@ final class FloatingPanelController: ObservableObject {
         if !panel.isVisible {
             panel.orderFrontRegardless()
             HotKeyManager.shared.notifyPanelVisibilityChanged()
+            FolderManager.shared.updatePollingTimerState()
         }
     }
 
@@ -324,6 +325,7 @@ final class FloatingPanelController: ObservableObject {
         panel.allowKeyFocus = false
         panel.orderOut(nil)
         HotKeyManager.shared.notifyPanelVisibilityChanged()
+        FolderManager.shared.updatePollingTimerState()
     }
 
     func positionBeside(savePanelFrame: NSRect) {

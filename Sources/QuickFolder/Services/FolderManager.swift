@@ -45,10 +45,16 @@ final class FolderManager: ObservableObject {
     private var storedRecents: [StoredRecentFolder] = []
     private var pinnedPathSet: Set<String> = []
     private var pollTimer: Timer?
+    private var cancellables = Set<AnyCancellable>()
     private var workspaceDeactivateToken: NSObjectProtocol?
     private var isRefreshingFinder = false
     private var isRefreshingSavedFiles = false
     private var lastSavedFilesRefreshTime: TimeInterval = 0
+
+    /// Exposed for diagnostics/tests so we can verify no Finder poll timer runs while hidden.
+    var isPollTimerActive: Bool {
+        pollTimer != nil
+    }
 
     private init() {
         self.autoJumpToAppDefault = UserDefaults.standard.bool(forKey: autoJumpAppDefaultKey)
@@ -60,14 +66,22 @@ final class FolderManager: ObservableObject {
 
     func startMonitoring() {
         refreshNow()
-        pollTimer?.invalidate()
-        // Only poll Finder when the floating panel or Save dialog is visible on screen
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard FloatingPanelController.shared.isPanelVisible || SavePanelDetector.shared.activePanel != nil else { return }
-                self?.refreshNow()
+        stopPollTimer()
+
+        if cancellables.isEmpty {
+            // Defer binding SavePanelDetector until after singleton initialization finishes to avoid init cycles
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.cancellables.isEmpty else { return }
+                SavePanelDetector.shared.$activePanel
+                    .receive(on: RunLoop.main)
+                    .sink { [weak self] _ in
+                        self?.updatePollingTimerState()
+                    }
+                    .store(in: &self.cancellables)
+                self.updatePollingTimerState()
             }
         }
+
         if workspaceDeactivateToken == nil {
             workspaceDeactivateToken = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didDeactivateApplicationNotification,
@@ -82,6 +96,36 @@ final class FolderManager: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Starts the 3s Finder refresh timer only while the floating panel or a detected Save/Open dialog is visible;
+    /// invalidates the timer immediately when both become hidden so idle QuickFolder runs zero Finder timers.
+    func updatePollingTimerState() {
+        let shouldPoll = FloatingPanelController.shared.isPanelVisible || SavePanelDetector.shared.activePanel != nil
+        if shouldPoll {
+            if pollTimer == nil {
+                refreshNow()
+                let timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        guard FloatingPanelController.shared.isPanelVisible || SavePanelDetector.shared.activePanel != nil else {
+                            self.stopPollTimer()
+                            return
+                        }
+                        self.refreshNow()
+                    }
+                }
+                timer.tolerance = 0.5
+                pollTimer = timer
+            }
+        } else {
+            stopPollTimer()
+        }
+    }
+
+    private func stopPollTimer() {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 
     func refreshNow() {
